@@ -1,200 +1,325 @@
+
+/*
+ * SPARK SYSTEM 1 - FINAL CORRECTED FIRMWARE
+ * Arduino Uno R3 + HC-05 + SG90
+ * Non-blocking state machine
+ */
+
 #include <SoftwareSerial.h>
+#include <Servo.h>
+#include <ctype.h>
 
-// SPARK SYSTEM 1 - CODE
-// Arduino Uno R3 + HC-05
-// Two-way Bluetooth communication
+// ================ PIN DEFINITIONS ================
 
-// HC-05: Arduino RX = A4, Arduino TX = A5
-SoftwareSerial BT(A4, A5);
+// Bluetooth
+const uint8_t BT_RX_PIN = A4;
+const uint8_t BT_TX_PIN = A5;
 
-// MOTOR PINS
-const uint8_t MOTOR_IN1_PIN = 5;
-const uint8_t MOTOR_IN2_PIN = 4;
-const uint8_t MOTOR_IN3_PIN = 7;
-const uint8_t MOTOR_IN4_PIN = 6;
+// Motor driver
+const uint8_t IN1_PIN = 5;
+const uint8_t IN2_PIN = 4;
+const uint8_t IN3_PIN = 7;
+const uint8_t IN4_PIN = 6;
 
-// SENSORS
-const uint8_t ULTRASONIC_TRIG_PIN = A0;
-const uint8_t ULTRASONIC_ECHO_PIN = A1;
-const uint8_t IR_EDGE_PIN = 2;
+// Sensors
+const uint8_t TRIG_PIN = A0;
+const uint8_t ECHO_PIN = A1;
+const uint8_t IR_PIN = 2;
 
-// OUTPUTS
+// Outputs
 const uint8_t LED1_PIN = 3;
 const uint8_t LED2_PIN = 10;
 const uint8_t HORN_PIN = 11;
+const uint8_t SERVO_PIN = 9;
+
+// ================ SETTINGS ================
 
 const uint8_t IR_EDGE_LEVEL = HIGH;
 
-// SENSOR SETTINGS
 const unsigned int OBSTACLE_DISTANCE_CM = 10;
+
+const unsigned long ULTRASONIC_INTERVAL_MS = 60;
 const unsigned long ULTRASONIC_TIMEOUT_US = 25000UL;
-const unsigned long ULTRASONIC_INTERVAL_MS = 60UL;
 
-// TIMINGS
 const unsigned long MANUAL_TURN_MS = 3000UL;
+
 const unsigned long BRIEF_STOP_MS = 100UL;
-const unsigned long AVOID_REVERSE_MS = 350UL;
-const unsigned long AVOID_TURN_RIGHT_MS = 500UL;
+
+const unsigned long OBS_REVERSE_MS = 350UL;
+const unsigned long OBS_TURN_RIGHT_MS = 530UL;
+
 const unsigned long EDGE_REVERSE_MS = 400UL;
-const unsigned long EDGE_TURN_RIGHT_MS = 500UL;
+const unsigned long EDGE_TURN_RIGHT_MS = 530UL;
 
-// STATES
-const uint8_t STATE_STOPPED = 0;
-const uint8_t STATE_FORWARD = 1;
-const uint8_t STATE_BACKWARD = 2;
-const uint8_t STATE_MANUAL_LEFT = 3;
-const uint8_t STATE_MANUAL_RIGHT = 4;
-const uint8_t STATE_AVOID_STOP_1 = 5;
-const uint8_t STATE_AVOID_REVERSE = 6;
-const uint8_t STATE_AVOID_STOP_2 = 7;
-const uint8_t STATE_AVOID_TURN_RIGHT = 8;
-const uint8_t STATE_AVOID_STOP_3 = 9;
-const uint8_t STATE_EDGE_STOP_1 = 10;
-const uint8_t STATE_EDGE_REVERSE = 11;
-const uint8_t STATE_EDGE_STOP_2 = 12;
-const uint8_t STATE_EDGE_TURN_RIGHT = 13;
-const uint8_t STATE_EDGE_STOP_3 = 14;
-const uint8_t STATE_STOPPING = 15;
+const unsigned long SERVO_INTERVAL_MS = 1000UL;
 
-uint8_t currentState = STATE_STOPPED;
+const int SERVO_ANGLE_LOW = 0;
+const int SERVO_ANGLE_HIGH = 70;
 
+// ================ OBJECTS ================
+
+SoftwareSerial BT(BT_RX_PIN, BT_TX_PIN);
+Servo scanServo;
+
+// ================ CAR STATES ================
+
+enum CarState {
+  STATE_STOPPED,
+  STATE_FORWARD,
+  STATE_BACKWARD,
+  STATE_LEFT_TIMED,
+  STATE_RIGHT_TIMED,
+
+  STATE_OBS_STOP_1,
+  STATE_OBS_REVERSE,
+  STATE_OBS_STOP_2,
+  STATE_OBS_TURN_RIGHT,
+  STATE_OBS_STOP_3,
+
+  STATE_EDGE_STOP_1,
+  STATE_EDGE_REVERSE,
+  STATE_EDGE_STOP_2,
+  STATE_EDGE_TURN_RIGHT,
+  STATE_EDGE_STOP_3
+};
+
+CarState carState = STATE_STOPPED;
+
+unsigned long stateStartTime = 0;
+unsigned long lastUltrasonicCheck = 0;
+
+bool ultrasonicCheckNow = false;
+
+// Servo
+bool servoRunning = false;
+int servoAngle = SERVO_ANGLE_LOW;
+unsigned long lastServoMoveTime = 0;
+
+// Output states
 bool led1State = false;
 bool led2State = false;
 bool hornState = false;
 
-unsigned long stateStartMs = 0;
-unsigned long lastPingMs = 0;
+// ================ MOTOR FUNCTIONS ================
 
-// MOTOR FUNCTIONS
+void setMotors(uint8_t a, uint8_t b,
+               uint8_t c, uint8_t d) {
 
-void stopMotors() {
-  digitalWrite(MOTOR_IN1_PIN, LOW);
-  digitalWrite(MOTOR_IN2_PIN, LOW);
-  digitalWrite(MOTOR_IN3_PIN, LOW);
-  digitalWrite(MOTOR_IN4_PIN, LOW);
+  digitalWrite(IN1_PIN, a);
+  digitalWrite(IN2_PIN, b);
+  digitalWrite(IN3_PIN, c);
+  digitalWrite(IN4_PIN, d);
 }
 
-void moveForward() {
-  digitalWrite(MOTOR_IN1_PIN, HIGH);
-  digitalWrite(MOTOR_IN2_PIN, LOW);
-  digitalWrite(MOTOR_IN3_PIN, LOW);
-  digitalWrite(MOTOR_IN4_PIN, HIGH);
+void motorsForward() {
+  setMotors(HIGH, LOW, LOW, HIGH);
 }
 
-void moveBackward() {
-  digitalWrite(MOTOR_IN1_PIN, LOW);
-  digitalWrite(MOTOR_IN2_PIN, HIGH);
-  digitalWrite(MOTOR_IN3_PIN, HIGH);
-  digitalWrite(MOTOR_IN4_PIN, LOW);
+void motorsBackward() {
+  setMotors(LOW, HIGH, HIGH, LOW);
 }
 
-void turnLeft() {
-  digitalWrite(MOTOR_IN1_PIN, LOW);
-  digitalWrite(MOTOR_IN2_PIN, HIGH);
-  digitalWrite(MOTOR_IN3_PIN, LOW);
-  digitalWrite(MOTOR_IN4_PIN, HIGH);
+void motorsLeft() {
+  setMotors(HIGH, LOW, HIGH, LOW);
 }
 
-void turnRight() {
-  digitalWrite(MOTOR_IN1_PIN, HIGH);
-  digitalWrite(MOTOR_IN2_PIN, LOW);
-  digitalWrite(MOTOR_IN3_PIN, HIGH);
-  digitalWrite(MOTOR_IN4_PIN, LOW);
+void motorsRight() {
+  setMotors(LOW, HIGH, LOW, HIGH);
 }
 
-// BLUETOOTH STATUS FUNCTION
-
-void sendStatus(const char* message) {
-  BT.println(message);
+void motorsStop() {
+  setMotors(LOW, LOW, LOW, LOW);
 }
 
-// STATE FUNCTION
+// ================ STATE CONTROL ================
 
-void enterState(uint8_t nextState, const char* message = nullptr) {
-  currentState = nextState;
-  stateStartMs = millis();
+void enterState(CarState newState, unsigned long now) {
 
-  if (nextState == STATE_FORWARD) {
-    moveForward();
-  }
-  else if (nextState == STATE_BACKWARD ||
-           nextState == STATE_AVOID_REVERSE ||
-           nextState == STATE_EDGE_REVERSE) {
-    moveBackward();
-  }
-  else if (nextState == STATE_MANUAL_LEFT) {
-    turnLeft();
-  }
-  else if (nextState == STATE_MANUAL_RIGHT ||
-           nextState == STATE_AVOID_TURN_RIGHT ||
-           nextState == STATE_EDGE_TURN_RIGHT) {
-    turnRight();
-  }
-  else {
-    stopMotors();
-  }
+  carState = newState;
+  stateStartTime = now;
 
-  if (message != nullptr) {
-    sendStatus(message);
+  switch (newState) {
+
+    case STATE_FORWARD:
+      motorsForward();
+      break;
+
+    case STATE_BACKWARD:
+    case STATE_OBS_REVERSE:
+    case STATE_EDGE_REVERSE:
+      motorsBackward();
+      break;
+
+    case STATE_LEFT_TIMED:
+      motorsLeft();
+      break;
+
+    case STATE_RIGHT_TIMED:
+    case STATE_OBS_TURN_RIGHT:
+    case STATE_EDGE_TURN_RIGHT:
+      motorsRight();
+      break;
+
+    default:
+      motorsStop();
+      break;
   }
 }
 
-// ULTRASONIC SENSOR
+void stopCarImmediate(unsigned long now) {
 
-unsigned int readUltrasonicCm() {
-  digitalWrite(ULTRASONIC_TRIG_PIN, LOW);
+  motorsStop();
+  enterState(STATE_STOPPED, now);
+
+  BT.println(F("Car is stopping"));
+  BT.println(F("Stopped"));
+}
+
+void startForward(unsigned long now) {
+
+  enterState(STATE_FORWARD, now);
+
+  ultrasonicCheckNow = true;
+
+  BT.println(F("Moving forward"));
+}
+
+void resumeForward(unsigned long now) {
+
+  enterState(STATE_FORWARD, now);
+
+  ultrasonicCheckNow = true;
+
+  BT.println(F("Moving forward"));
+}
+
+// ================ ULTRASONIC SENSOR ================
+
+long readUltrasonicDistanceCm() {
+
+  digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
 
-  digitalWrite(ULTRASONIC_TRIG_PIN, HIGH);
+  digitalWrite(TRIG_PIN, HIGH);
   delayMicroseconds(10);
-  digitalWrite(ULTRASONIC_TRIG_PIN, LOW);
+
+  digitalWrite(TRIG_PIN, LOW);
 
   unsigned long duration = pulseIn(
-    ULTRASONIC_ECHO_PIN,
+    ECHO_PIN,
     HIGH,
     ULTRASONIC_TIMEOUT_US
   );
 
-  if (duration == 0) return 999;
+  if (duration == 0) {
+    return -1;
+  }
 
-  unsigned long cm = duration / 58UL;
-
-  return (cm == 0) ? 1 : (unsigned int)cm;
+  return (long)(duration / 58UL);
 }
 
-// BLUETOOTH COMMAND HANDLER
+// ================ SERVO CONTROL ================
 
-void handleBluetoothCommands() {
-  while (BT.available() > 0) {
-    char cmd = (char)BT.read();
+void toggleServo(unsigned long now) {
 
-    if (cmd == 'F') {
-      enterState(STATE_FORWARD, "Moving forward");
+  if (!servoRunning) {
+
+    servoRunning = true;
+
+    servoAngle = SERVO_ANGLE_LOW;
+
+    scanServo.attach(SERVO_PIN);
+    scanServo.write(servoAngle);
+
+    lastServoMoveTime = now;
+
+    BT.println(F("Servo ON"));
+  }
+
+  else {
+
+    servoRunning = false;
+
+    if (scanServo.attached()) {
+      scanServo.detach();
     }
 
-    else if (cmd == 'B') {
-      enterState(STATE_BACKWARD, "Moving backward");
+    BT.println(F("Servo OFF"));
+  }
+}
+
+void updateServo(unsigned long now) {
+
+  if (!servoRunning) {
+    return;
+  }
+
+  if (now - lastServoMoveTime >= SERVO_INTERVAL_MS) {
+
+    lastServoMoveTime = now;
+
+    if (servoAngle == SERVO_ANGLE_LOW) {
+      servoAngle = SERVO_ANGLE_HIGH;
+    }
+    else {
+      servoAngle = SERVO_ANGLE_LOW;
     }
 
-    else if (cmd == 'S') {
-      enterState(STATE_STOPPING, "Car is stopping");
-    }
+    scanServo.write(servoAngle);
+  }
+}
 
-    else if (cmd == 'L') {
-      enterState(
-        STATE_MANUAL_LEFT,
-        "Moving left for three seconds"
-      );
-    }
+// ================ BLUETOOTH COMMANDS ================
 
-    else if (cmd == 'R') {
-      enterState(
-        STATE_MANUAL_RIGHT,
-        "Moving right for three seconds"
-      );
-    }
+void handleBluetoothCommand(char rawCmd,
+                            unsigned long now) {
 
-    else if (cmd == 'H') {
+  if (rawCmd == '\r' || rawCmd == '\n' ||
+      rawCmd == ' ' || rawCmd == '\t') {
+    return;
+  }
+
+  char cmd = (char)toupper((unsigned char)rawCmd);
+
+  switch (cmd) {
+
+    case 'F':
+      startForward(now);
+      break;
+
+    case 'B':
+
+      enterState(STATE_BACKWARD, now);
+
+      BT.println(F("Moving backward"));
+      break;
+
+    case 'S':
+
+      stopCarImmediate(now);
+      break;
+
+    case 'L':
+
+      enterState(STATE_LEFT_TIMED, now);
+
+      BT.println(F("Moving left"));
+      break;
+
+    case 'R':
+
+      enterState(STATE_RIGHT_TIMED, now);
+
+      BT.println(F("Moving right"));
+      break;
+
+    case 'I':
+
+      toggleServo(now);
+      break;
+
+    case 'H':
+
       hornState = !hornState;
 
       digitalWrite(
@@ -202,10 +327,13 @@ void handleBluetoothCommands() {
         hornState ? HIGH : LOW
       );
 
-      sendStatus(hornState ? "Horn ON" : "Horn OFF");
-    }
+      BT.println(
+        hornState ? F("Horn ON") : F("Horn OFF")
+      );
+      break;
 
-    else if (cmd == '1') {
+    case '1':
+
       led1State = !led1State;
 
       digitalWrite(
@@ -213,10 +341,13 @@ void handleBluetoothCommands() {
         led1State ? HIGH : LOW
       );
 
-      sendStatus(led1State ? "LED1 ON" : "LED1 OFF");
-    }
+      BT.println(
+        led1State ? F("LED1 ON") : F("LED1 OFF")
+      );
+      break;
 
-    else if (cmd == '2') {
+    case '2':
+
       led2State = !led2State;
 
       digitalWrite(
@@ -224,146 +355,231 @@ void handleBluetoothCommands() {
         led2State ? HIGH : LOW
       );
 
-      sendStatus(led2State ? "LED2 ON" : "LED2 OFF");
+      BT.println(
+        led2State ? F("LED2 ON") : F("LED2 OFF")
+      );
+      break;
+
+    default:
+      break;
+  }
+}
+
+void handleBluetooth(unsigned long now) {
+
+  while (BT.available() > 0) {
+
+    char cmd = (char)BT.read();
+
+    handleBluetoothCommand(cmd, millis());
+  }
+}
+
+// ================ AVOIDANCE SEQUENCES ================
+
+void updateAvoidance(unsigned long now) {
+
+  switch (carState) {
+
+    // ULTRASONIC AVOIDANCE
+
+    case STATE_OBS_STOP_1:
+
+      if (now - stateStartTime >= BRIEF_STOP_MS) {
+
+        enterState(STATE_OBS_REVERSE, now);
+        BT.println(F("Moving backward"));
+      }
+      break;
+
+    case STATE_OBS_REVERSE:
+
+      if (now - stateStartTime >= OBS_REVERSE_MS) {
+
+        enterState(STATE_OBS_STOP_2, now);
+      }
+      break;
+
+    case STATE_OBS_STOP_2:
+
+      if (now - stateStartTime >= BRIEF_STOP_MS) {
+
+        enterState(STATE_OBS_TURN_RIGHT, now);
+        BT.println(F("Turning right"));
+      }
+      break;
+
+    case STATE_OBS_TURN_RIGHT:
+
+      if (now - stateStartTime >= OBS_TURN_RIGHT_MS) {
+
+        enterState(STATE_OBS_STOP_3, now);
+      }
+      break;
+
+    case STATE_OBS_STOP_3:
+
+      if (now - stateStartTime >= BRIEF_STOP_MS) {
+
+        resumeForward(now);
+      }
+      break;
+
+    // IR EDGE AVOIDANCE
+
+    case STATE_EDGE_STOP_1:
+
+      if (now - stateStartTime >= BRIEF_STOP_MS) {
+
+        enterState(STATE_EDGE_REVERSE, now);
+        BT.println(F("Moving backward"));
+      }
+      break;
+
+    case STATE_EDGE_REVERSE:
+
+      if (now - stateStartTime >= EDGE_REVERSE_MS) {
+
+        enterState(STATE_EDGE_STOP_2, now);
+      }
+      break;
+
+    case STATE_EDGE_STOP_2:
+
+      if (now - stateStartTime >= BRIEF_STOP_MS) {
+
+        enterState(STATE_EDGE_TURN_RIGHT, now);
+        BT.println(F("Turning right"));
+      }
+      break;
+
+    case STATE_EDGE_TURN_RIGHT:
+
+      if (now - stateStartTime >= EDGE_TURN_RIGHT_MS) {
+
+        enterState(STATE_EDGE_STOP_3, now);
+      }
+      break;
+
+    case STATE_EDGE_STOP_3:
+
+      if (now - stateStartTime >= BRIEF_STOP_MS) {
+
+        resumeForward(now);
+      }
+      break;
+
+    default:
+      break;
+  }
+}
+
+// ================ SENSOR MONITORING ================
+
+void monitorSensors(unsigned long now) {
+
+  if (carState != STATE_FORWARD) {
+    return;
+  }
+
+  // IR EDGE DETECTION HAS PRIORITY
+
+  if (digitalRead(IR_PIN) == IR_EDGE_LEVEL) {
+
+    BT.println(F("Edge detected"));
+
+    enterState(STATE_EDGE_STOP_1, now);
+
+    return;
+  }
+
+  // ULTRASONIC DETECTION
+
+  if (ultrasonicCheckNow ||
+      now - lastUltrasonicCheck >= ULTRASONIC_INTERVAL_MS) {
+
+    ultrasonicCheckNow = false;
+    lastUltrasonicCheck = now;
+
+    long distance = readUltrasonicDistanceCm();
+
+    // Ignore invalid echo readings
+    if (distance > 0 &&
+        distance <= OBSTACLE_DISTANCE_CM) {
+
+      BT.println(F("Obstacle detected"));
+
+      enterState(STATE_OBS_STOP_1, millis());
+
+      return;
     }
   }
 }
 
-// SETUP
+// ================ SETUP ================
 
 void setup() {
-  pinMode(MOTOR_IN1_PIN, OUTPUT);
-  pinMode(MOTOR_IN2_PIN, OUTPUT);
-  pinMode(MOTOR_IN3_PIN, OUTPUT);
-  pinMode(MOTOR_IN4_PIN, OUTPUT);
+
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+  pinMode(IN3_PIN, OUTPUT);
+  pinMode(IN4_PIN, OUTPUT);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  pinMode(IR_PIN, INPUT);
 
   pinMode(LED1_PIN, OUTPUT);
   pinMode(LED2_PIN, OUTPUT);
   pinMode(HORN_PIN, OUTPUT);
 
-  pinMode(ULTRASONIC_TRIG_PIN, OUTPUT);
-  pinMode(ULTRASONIC_ECHO_PIN, INPUT);
-  pinMode(IR_EDGE_PIN, INPUT);
-
-  stopMotors();
+  digitalWrite(TRIG_PIN, LOW);
 
   digitalWrite(LED1_PIN, LOW);
   digitalWrite(LED2_PIN, LOW);
   digitalWrite(HORN_PIN, LOW);
-  digitalWrite(ULTRASONIC_TRIG_PIN, LOW);
 
-  // HC-05 Bluetooth communication
+  motorsStop();
+
   BT.begin(9600);
 
-  enterState(STATE_STOPPED);
+  enterState(STATE_STOPPED, millis());
+
+  BT.println(F("SPARK SYSTEM 1 READY"));
 }
 
-// MAIN LOOP
+// ================ MAIN LOOP ================
 
 void loop() {
-  handleBluetoothCommands();
 
   unsigned long now = millis();
 
-  // STOP COMMAND
-  if (currentState == STATE_STOPPING) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_STOPPED, "Stopped");
+  // 1. Bluetooth commands always checked first
+  handleBluetooth(now);
+
+  now = millis();
+
+  // 2. Independent servo operation
+  updateServo(now);
+
+  // 3. Timed manual turns
+  if (carState == STATE_LEFT_TIMED ||
+      carState == STATE_RIGHT_TIMED) {
+
+    if (now - stateStartTime >= MANUAL_TURN_MS) {
+
+      enterState(STATE_STOPPED, now);
+
+      BT.println(F("Stopped"));
     }
   }
 
-  // FORWARD + EDGE + OBSTACLE DETECTION
-  else if (currentState == STATE_FORWARD) {
+  // 4. Obstacle and edge avoidance sequences
+  updateAvoidance(now);
 
-    if (digitalRead(IR_EDGE_PIN) == IR_EDGE_LEVEL) {
-      sendStatus("Edge detected");
-      enterState(STATE_EDGE_STOP_1);
-      return;
-    }
-
-    if (now - lastPingMs >= ULTRASONIC_INTERVAL_MS) {
-      lastPingMs = now;
-
-      if (readUltrasonicCm() <= OBSTACLE_DISTANCE_CM) {
-        sendStatus("Obstacle detected");
-        enterState(STATE_AVOID_STOP_1);
-      }
-    }
-  }
-
-  // MANUAL LEFT AND RIGHT
-  else if (
-    currentState == STATE_MANUAL_LEFT ||
-    currentState == STATE_MANUAL_RIGHT
-  ) {
-    if (now - stateStartMs >= MANUAL_TURN_MS) {
-      enterState(STATE_STOPPED, "Stopped");
-    }
-  }
-
-  // OBSTACLE AVOIDANCE
-
-  else if (currentState == STATE_AVOID_STOP_1) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_AVOID_REVERSE, "Moving backward");
-    }
-  }
-
-  else if (currentState == STATE_AVOID_REVERSE) {
-    if (now - stateStartMs >= AVOID_REVERSE_MS) {
-      enterState(STATE_AVOID_STOP_2);
-    }
-  }
-
-  else if (currentState == STATE_AVOID_STOP_2) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_AVOID_TURN_RIGHT, "Turning right");
-    }
-  }
-
-  else if (currentState == STATE_AVOID_TURN_RIGHT) {
-    if (now - stateStartMs >= AVOID_TURN_RIGHT_MS) {
-      enterState(STATE_AVOID_STOP_3);
-    }
-  }
-
-  else if (currentState == STATE_AVOID_STOP_3) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_FORWARD, "Moving forward");
-    }
-  }
-
-  // EDGE AVOIDANCE
-
-  else if (currentState == STATE_EDGE_STOP_1) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_EDGE_REVERSE, "Moving backward");
-    }
-  }
-
-  else if (currentState == STATE_EDGE_REVERSE) {
-    if (now - stateStartMs >= EDGE_REVERSE_MS) {
-      enterState(STATE_EDGE_STOP_2);
-    }
-  }
-
-  else if (currentState == STATE_EDGE_STOP_2) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_EDGE_TURN_RIGHT, "Turning right");
-    }
-  }
-
-  else if (currentState == STATE_EDGE_TURN_RIGHT) {
-    if (now - stateStartMs >= EDGE_TURN_RIGHT_MS) {
-      enterState(STATE_EDGE_STOP_3);
-    }
-  }
-
-  else if (currentState == STATE_EDGE_STOP_3) {
-    if (now - stateStartMs >= BRIEF_STOP_MS) {
-      enterState(STATE_FORWARD, "Moving forward");
-    }
-  }
+  // 5. Check sensors only while moving forward
+  monitorSensors(millis());
 }
 
-// END OF SPARK SYSTEM 1 SKETCH
+// ================ END OF SPARK SYSTEM 1 ================
