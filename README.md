@@ -12,6 +12,7 @@ Spark is a two-system robotics project developed by Ojas Kumar.
 - IR edge detection
 - Two DC motors
 - LED lights and horn
+- Servo motor
 
 ## System 2 – ESP32 Voice Assistant
 
